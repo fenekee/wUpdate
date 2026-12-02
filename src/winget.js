@@ -1,65 +1,19 @@
 import { execSync, spawn } from 'child_process';
+import {
+  isElevated,
+  isWorkerConnected,
+  runElevatedWinget,
+  closeElevatedWorker,
+} from './elevated-runner.js';
 
-/**
- * Check if current process is running with Administrator privileges
- */
-export function isElevated() {
-  try {
-    execSync('net session', { stdio: 'ignore', windowsHide: true });
-    return true;
-  } catch {
-    return false;
-  }
-}
+export { isElevated, isWorkerConnected, closeElevatedWorker };
 
-/**
- * Check if gsudo is installed and available in PATH
- */
-export function hasGsudo() {
-  try {
-    execSync('gsudo --version', { stdio: 'ignore', windowsHide: true });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Ensure elevation once per session via gsudo credentials cache,
- * avoiding repeated Windows UAC prompts on every installation.
- * Returns { elevated: boolean, usedGsudo: boolean, gsudoCacheStarted: boolean }
- */
-export function ensureElevation() {
-  if (isElevated()) {
-    return { elevated: true, usedGsudo: false, gsudoCacheStarted: false };
-  }
-
-  if (!hasGsudo()) {
-    return { elevated: false, usedGsudo: false, gsudoCacheStarted: false };
-  }
-
-  try {
-    execSync(`gsudo cache on -p ${process.pid}`, {
-      stdio: 'inherit',
-      windowsHide: true,
-    });
-    return { elevated: true, usedGsudo: true, gsudoCacheStarted: true };
-  } catch {
-    return { elevated: false, usedGsudo: false, gsudoCacheStarted: false };
-  }
-}
-
-/**
- * Stop gsudo credentials cache if we started it
- */
-export function cleanupElevation(gsudoCacheStarted) {
-  if (!gsudoCacheStarted) return;
-  try {
-    execSync('gsudo cache off', { stdio: 'ignore', windowsHide: true });
-  } catch {
-    // ignore cleanup errors
-  }
-}
+const NON_INTERACTIVE_FLAGS = [
+  '--silent',
+  '--accept-package-agreements',
+  '--accept-source-agreements',
+  '--disable-interactivity',
+];
 
 /**
  * Run a winget read-only command asynchronously (keeps CLI spinners smooth)
@@ -232,73 +186,131 @@ function parseWingetShow(output) {
 }
 
 /**
- * Run a winget install/upgrade command silently & minimized in taskbar,
- * optionally elevated via gsudo.
+ * Detect whether a winget failure in elevated mode is due to a User-Scope-only package
+ * (e.g., Discord, Spotify, VS Code User)
  */
-function runWingetMinimized(wingetArgs, useGsudo = false) {
+function isUserScopeError(output = '', code = 0) {
+  if (code === 0) return false;
+  const text = output.toLowerCase();
+  const patterns = [
+    'user scope',
+    'scope user',
+    'per-user',
+    'per user',
+    'machine scope',
+    'cannot be installed for all users',
+    'only supports user',
+    'no applicable installer',
+    'aucun programme d\'installation applicable',
+    'aucun programme d’installation applicable',
+    'not applicable to the current system',
+    '0x8a150014', // APPINSTALLER_CLI_ERROR_NO_APPLICABLE_INSTALLER
+    '0x8a15002b', // APPINSTALLER_CLI_ERROR_INSTALLER_PROHIBITS_ELEVATION
+    'elevated',
+    'administrator',
+    'administrateur',
+  ];
+  return patterns.some((p) => text.includes(p));
+}
+
+/**
+ * Run a winget command directly in the standard (non-admin) main process
+ * with `--scope user` as a fallback for User-Scope-only packages.
+ */
+function runWingetUserScope(action, id, { onStdout, onStderr } = {}) {
   return new Promise((resolve) => {
-    const fullArgs = [
-      ...wingetArgs,
-      '--silent',
-      '--accept-source-agreements',
-      '--accept-package-agreements',
-    ];
+    const args = [action, '--id', id, '--scope', 'user', ...NON_INTERACTIVE_FLAGS];
+    const proc = spawn('winget', args, { windowsHide: true });
 
-    const psArgList = fullArgs
-      .map(a => `'${a.replace(/'/g, "''")}'`)
-      .join(',');
-
-    // Launch winget minimized in taskbar so installers don't pop up in foreground
-    const psCmd = `$p = Start-Process -FilePath 'winget' -ArgumentList ${psArgList} -WindowStyle Minimized -Wait -PassThru; exit $p.ExitCode`;
-
-    const cmd = useGsudo ? 'gsudo' : 'powershell';
-    const cmdArgs = useGsudo
-      ? ['powershell', '-NoProfile', '-WindowStyle', 'Hidden', '-Command', psCmd]
-      : ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psCmd];
-
-    const proc = spawn(cmd, cmdArgs, {
-      windowsHide: true,
-    });
-
-    let output = '';
+    let stdout = '';
+    let stderr = '';
 
     proc.stdout.on('data', (data) => {
-      output += data.toString();
+      const text = data.toString('utf-8');
+      stdout += text;
+      if (onStdout) onStdout(text);
     });
 
     proc.stderr.on('data', (data) => {
-      output += data.toString();
+      const text = data.toString('utf-8');
+      stderr += text;
+      if (onStderr) onStderr(text);
     });
 
     proc.on('close', (code) => {
-      resolve({ success: code === 0, code, output });
+      resolve({
+        success: code === 0,
+        code: code ?? -1,
+        stdout,
+        stderr,
+        output: stdout + stderr,
+        fallbackUserScope: true,
+      });
     });
 
     proc.on('error', (err) => {
-      resolve({ success: false, code: -1, output: err.message });
+      resolve({
+        success: false,
+        code: -1,
+        stdout,
+        stderr: stderr + err.message,
+        output: stdout + stderr + err.message,
+        fallbackUserScope: true,
+      });
     });
   });
 }
 
 /**
- * Upgrade a specific package by ID (minimized & elevated if gsudo available)
+ * Execute an elevated winget action (install, upgrade, uninstall, upgradeAll)
+ * via the persistent admin-worker Named Pipe, with automatic User Scope fallback.
  */
-export function upgradePackage(packageId, useGsudo = false) {
-  return runWingetMinimized(['upgrade', '--id', packageId], useGsudo);
+async function executeWingetAction(action, id, callbacks = {}) {
+  try {
+    const result = await runElevatedWinget({ action, id }, callbacks);
+
+    if (!result.success && id && isUserScopeError(result.output, result.code)) {
+      return await runWingetUserScope(action, id, callbacks);
+    }
+
+    return result;
+  } catch (err) {
+    return {
+      success: false,
+      code: -1,
+      stdout: '',
+      stderr: err.message,
+      output: err.message,
+    };
+  }
 }
 
 /**
- * Install a specific package by ID (minimized & elevated if gsudo available)
+ * Upgrade a specific package by ID (elevated worker + User Scope fallback)
  */
-export function installPackage(packageId, useGsudo = false) {
-  return runWingetMinimized(['install', '--id', packageId], useGsudo);
+export function upgradePackage(packageId, callbacks = {}) {
+  return executeWingetAction('upgrade', packageId, callbacks);
 }
 
 /**
- * Upgrade all packages (minimized & elevated if gsudo available)
+ * Install a specific package by ID (elevated worker + User Scope fallback)
  */
-export function upgradeAll(useGsudo = false) {
-  return runWingetMinimized(['upgrade', '--all'], useGsudo);
+export function installPackage(packageId, callbacks = {}) {
+  return executeWingetAction('install', packageId, callbacks);
+}
+
+/**
+ * Uninstall a specific package by ID (elevated worker + User Scope fallback)
+ */
+export function uninstallPackage(packageId, callbacks = {}) {
+  return executeWingetAction('uninstall', packageId, callbacks);
+}
+
+/**
+ * Upgrade all packages (elevated worker)
+ */
+export function upgradeAll(callbacks = {}) {
+  return executeWingetAction('upgradeAll', undefined, callbacks);
 }
 
 /**

@@ -11,11 +11,10 @@ import {
   installPackage,
   getWingetVersion,
   getSystemInfo,
-  ensureElevation,
-  cleanupElevation,
   isElevated,
-  hasGsudo,
+  closeElevatedWorker,
 } from './winget.js';
+import { ensureElevatedWorker, isWorkerConnected } from './elevated-runner.js';
 import {
   theme,
   drawBox,
@@ -38,16 +37,6 @@ const BANNER = `
  ██║███╗██║██║   ██║██╔═══╝ ██║  ██║██╔══██║   ██║   ██╔══╝  
  ╚███╔███╔╝╚██████╔╝██║     ██████╔╝██║  ██║   ██║   ███████╗
   ╚══╝╚══╝  ╚═════╝ ╚═╝     ╚═════╝ ╚═╝  ╚═╝   ╚═╝   ╚══════╝`;
-
-// Session elevation state (cached via gsudo)
-let sessionElevation = null;
-
-function getSessionElevation() {
-  if (!sessionElevation) {
-    sessionElevation = ensureElevation();
-  }
-  return sessionElevation;
-}
 
 // ═══════════════════════════════════════════════════════════
 // Update Display: Globe (left) + Progress panel (right)
@@ -213,10 +202,10 @@ async function main() {
   // System info
   const sysInfo = getSystemInfo();
   const wingetVer = getWingetVersion();
-  const gsudoBadge = isElevated()
+  const elevBadge = isElevated()
     ? theme.accent(' ADMIN ')
-    : hasGsudo()
-      ? theme.primary(' gsudo ready ')
+    : isWorkerConnected()
+      ? theme.accent(' PIPE ADMIN ')
       : theme.muted(' std ');
   const now = new Date();
   const dateStr = now.toLocaleDateString('fr-FR', {
@@ -229,7 +218,7 @@ async function main() {
     theme.dim('│') +
     theme.accent(` winget ${wingetVer} `) +
     theme.dim('│') +
-    gsudoBadge +
+    elevBadge +
     theme.dim('│') +
     theme.muted(` ${dateStr} `) +
     theme.dim('─╮')
@@ -361,7 +350,7 @@ async function mainMenu(packages, width) {
         await main();
         return;
       case 'exit':
-        cleanupElevation(sessionElevation?.gsudoCacheStarted);
+        closeElevatedWorker();
         console.log('');
         console.log(theme.dim('  Goodbye! ') + theme.accent('⟐'));
         console.log('');
@@ -373,10 +362,21 @@ async function mainMenu(packages, width) {
 async function runUpdates(toUpdate, width) {
   console.log('');
 
-  // Elevate once via gsudo if available
-  const elev = getSessionElevation();
-  if (elev.usedGsudo) {
-    console.log(theme.accent('  ⟐ gsudo elevation cached — UAC prompts skipped'));
+  // Ensure elevated background worker is running (1 UAC prompt per session)
+  if (!isWorkerConnected()) {
+    const elevSpinner = ora({
+      text: theme.primary(' Starting elevated admin worker...'),
+      spinner: 'dots12',
+      color: 'cyan',
+    }).start();
+    try {
+      await ensureElevatedWorker();
+      elevSpinner.succeed(theme.accent(' Elevated admin worker connected (UAC cached for session)'));
+    } catch (err) {
+      elevSpinner.fail(theme.error(' Elevation failed: ' + err.message));
+      console.log('');
+      return;
+    }
   }
 
   const display = new UpdateDisplay();
@@ -394,7 +394,7 @@ async function runUpdates(toUpdate, width) {
       display.updatePackage(pkg.name, i + 1, remaining, 'UPGRADING');
     }
 
-    const result = await upgradePackage(pkg.id, elev.usedGsudo);
+    const result = await upgradePackage(pkg.id);
 
     if (result.success) {
       successCount++;
@@ -638,15 +638,26 @@ async function searchAndInstallFlow(width) {
 
     // Perform installation with globe animation
     console.log('');
-    const elev = getSessionElevation();
-    if (elev.usedGsudo) {
-      console.log(theme.accent('  ⟐ gsudo elevation cached — UAC prompts skipped'));
+    if (!isWorkerConnected()) {
+      const elevSpinner = ora({
+        text: theme.primary(' Starting elevated admin worker...'),
+        spinner: 'dots12',
+        color: 'cyan',
+      }).start();
+      try {
+        await ensureElevatedWorker();
+        elevSpinner.succeed(theme.accent(' Elevated admin worker connected (UAC cached for session)'));
+      } catch (err) {
+        elevSpinner.fail(theme.error(' Elevation failed: ' + err.message));
+        console.log('');
+        return;
+      }
     }
 
     const display = new UpdateDisplay();
     display.start(picked.name, 1, 1, [], 'INSTALLING');
 
-    const result = await installPackage(picked.id, elev.usedGsudo);
+    const result = await installPackage(picked.id);
 
     display.stop();
 
@@ -681,7 +692,7 @@ async function searchAndInstallFlow(width) {
 
 process.on('SIGINT', () => {
   process.stdout.write('\x1B[?25h');
-  cleanupElevation(sessionElevation?.gsudoCacheStarted);
+  closeElevatedWorker();
   console.log('');
   console.log(theme.dim('  Interrupted. Goodbye! ') + theme.accent('⟐'));
   process.exit(0);
@@ -689,7 +700,7 @@ process.on('SIGINT', () => {
 
 main().catch((err) => {
   process.stdout.write('\x1B[?25h');
-  cleanupElevation(sessionElevation?.gsudoCacheStarted);
+  closeElevatedWorker();
   console.error(theme.error('Fatal error:'), err.message);
   process.exit(1);
 });

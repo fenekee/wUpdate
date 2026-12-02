@@ -7,8 +7,8 @@
 - 🔍 **Search & Install** — search `winget` packages (like `flatpak search`), inspect details, and install directly (`Esc` to return to main menu)
 - ⬆️ **Update All** — upgrade all outdated packages at once
 - ☰ **Select Packages** — interactively pick specific packages to update
-- 🛡️ **gsudo Elevation** — caches admin credentials once per session to skip repeated UAC prompts
-- 📉 **Silent & Minimized** — installers run with `--silent` and minimized in the taskbar so they don't steal focus
+- 🛡️ **Single UAC Elevation** — spawns a background admin worker over a Windows Named Pipe (`admin-worker.js`) so you only get one UAC prompt per session, with automatic `--scope user` fallback for User-Scope apps (Discord, Spotify, VS Code User)
+- 📉 **Non-Interactive & Silent** — runs `winget` with `--silent --accept-package-agreements --accept-source-agreements --disable-interactivity`
 - 🌐 **3D Spinning Globe + Status Panel** — live rotating Earth (`WORLD VIEW`) alongside an animated progress panel (`UPDATE STATUS`)
 
 ## Installation
@@ -39,4 +39,3 @@ wupdate
 - Windows 10/11
 - [winget](https://aka.ms/getwinget) (Windows Package Manager)
 - Node.js 18+
-- Optional: [gsudo](https://github.com/gerardog/gsudo) (to skip repeated UAC prompts)
